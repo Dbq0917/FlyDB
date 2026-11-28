@@ -11,6 +11,7 @@ type Iterator struct {
 	indexIter index.Iterator
 	db        *DB
 	options   config.IteratorOptions
+	err       error
 }
 
 // NewIterator Initializes the iterator
@@ -24,16 +25,19 @@ func (db *DB) NewIterator(opt config.IteratorOptions) *Iterator {
 }
 
 func (it *Iterator) Rewind() {
+	it.err = nil
 	it.indexIter.Rewind()
 	it.skipToNext()
 }
 
 func (it *Iterator) Seek(key []byte) {
+	it.err = nil
 	it.indexIter.Seek(key)
 	it.skipToNext()
 }
 
 func (it *Iterator) Next() {
+	it.err = nil
 	it.indexIter.Next()
 	it.skipToNext()
 }
@@ -51,7 +55,19 @@ func (it *Iterator) Value() ([]byte, error) {
 	it.db.lock.RLock()
 	defer it.db.lock.RUnlock()
 
-	return it.db.getValueByPosition(logRecordPst)
+	value, err := it.db.getValueByPosition(logRecordPst)
+	it.err = err
+	return value, err
+}
+
+// Err returns the error from the last Value call, if any.
+func (it *Iterator) Err() error {
+	return it.err
+}
+
+// Error returns the error from the last Value call, if any.
+func (it *Iterator) Error() error {
+	return it.err
 }
 
 func (it *Iterator) Close() {

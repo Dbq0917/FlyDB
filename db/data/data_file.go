@@ -63,6 +63,9 @@ func (df *DataFile) ReadLogRecord(offset int64) (*LogRecord, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	if offset < 0 || offset >= fileSize {
+		return nil, 0, io.EOF
+	}
 
 	var headerBytes int64 = maxLogRecordHeaderSize
 	if offset+maxLogRecordHeaderSize > fileSize {
@@ -78,7 +81,7 @@ func (df *DataFile) ReadLogRecord(offset int64) (*LogRecord, int64, error) {
 	header, headerSize := decodeLogRecordHeader(headerBuf)
 	// The following conditions indicate reaching the end of the file, directly return EOF
 	if header == nil {
-		return nil, 0, io.EOF
+		return nil, 0, io.ErrUnexpectedEOF
 	}
 	if header.crc == 0 && header.keySize == 0 && header.valueSize == 0 {
 		return nil, 0, io.EOF
@@ -86,7 +89,14 @@ func (df *DataFile) ReadLogRecord(offset int64) (*LogRecord, int64, error) {
 
 	// Retrieve the lengths of the key and value
 	keySize, valueSize := int64(header.keySize), int64(header.valueSize)
-	var recordSize = headerSize + keySize + valueSize
+	if headerSize > int64(len(headerBuf)) {
+		return nil, 0, io.ErrUnexpectedEOF
+	}
+	dataSize := keySize + valueSize
+	if dataSize < keySize || dataSize > fileSize-offset-headerSize {
+		return nil, 0, io.ErrUnexpectedEOF
+	}
+	recordSize := headerSize + dataSize
 
 	logRecord := &LogRecord{Type: header.recordType}
 
@@ -104,7 +114,7 @@ func (df *DataFile) ReadLogRecord(offset int64) (*LogRecord, int64, error) {
 	// Verify CRC (check data integrity)
 	crc := getLogRecordCRC(logRecord, headerBuf[crc32.Size:headerSize])
 	if crc != header.crc {
-		return nil, 0, ErrInvalidCRC
+		return nil, recordSize, ErrInvalidCRC
 	}
 	return logRecord, recordSize, nil
 }
@@ -132,12 +142,26 @@ func (df *DataFile) Sync() error {
 	return df.IoManager.Sync()
 }
 
+// Size returns the logical size of the data file.
+func (df *DataFile) Size() (int64, error) {
+	return df.IoManager.Size()
+}
+
 func (df *DataFile) Close() error {
 	return df.IoManager.Close()
 }
 
 func (df *DataFile) readNBytes(n int64, offset int64) (b []byte, err error) {
+	if n < 0 || offset < 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
 	b = make([]byte, n)
-	_, err = df.IoManager.Read(b, offset)
-	return
+	read, err := df.IoManager.Read(b, offset)
+	if int64(read) < n {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return b[:read], err
+	}
+	return b, err
 }

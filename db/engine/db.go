@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"github.com/ByteStorage/FlyDB/config"
 	data2 "github.com/ByteStorage/FlyDB/db/data"
@@ -292,7 +293,34 @@ func (db *DB) GetListKeys() [][]byte {
 
 // Fold get all the data and perform the operation specified by the user.
 // The function returns false to exit
-func (db *DB) Fold(f func(key []byte, value []byte) bool) error {
+//
+// The callback may either be func(key, value []byte) bool for compatibility,
+// or func(key, value []byte, err error) bool. In the latter form a read error
+// is reported for that record and iteration continues when the callback
+// returns true.
+func (db *DB) Fold(f interface{}) error {
+	switch callback := f.(type) {
+	case FoldFunc:
+		return db.foldWithError(callback)
+	case func(key []byte, value []byte, err error) bool:
+		return db.foldWithError(FoldFunc(callback))
+	case func(key []byte, value []byte) bool:
+		return db.fold(callback)
+	default:
+		return errors.New("invalid fold callback")
+	}
+}
+
+// FoldFunc is a per-record fold callback. A non-nil error means that the
+// current record could not be read; the callback decides whether to continue.
+type FoldFunc func(key []byte, value []byte, err error) bool
+
+// FoldWithError folds records and reports read errors to the callback.
+func (db *DB) FoldWithError(f FoldFunc) error {
+	return db.foldWithError(f)
+}
+
+func (db *DB) fold(f func(key []byte, value []byte) bool) error {
 	// Acquire a read lock to ensure data consistency
 	db.lock.RLock()
 	defer db.lock.RUnlock()
@@ -319,11 +347,41 @@ func (db *DB) Fold(f func(key []byte, value []byte) bool) error {
 	return nil
 }
 
+func (db *DB) foldWithError(f FoldFunc) error {
+	// Acquire a read lock to ensure data consistency
+	db.lock.RLock()
+	defer db.lock.RUnlock()
+
+	// Retrieve an iterator for the index
+	iterator := db.index.Iterator(false)
+
+	// Iterate over the index
+	for iterator.Rewind(); iterator.Valid(); iterator.Next() {
+		key := iterator.Key()
+		value, err := db.getValueByPosition(iterator.Value())
+		if err != nil {
+			value = nil
+		}
+
+		// Invoke the provided function with the key, value and per-record error.
+		// If the function returns false, stop folding and exit the loop.
+		if !f(key, value, err) {
+			break
+		}
+	}
+
+	return nil
+}
+
 // getValueByPosition Get the corresponding value based on the location index information
 func (db *DB) getValueByPosition(logRecordPst *data2.LogRecordPst) ([]byte, error) {
+	if logRecordPst == nil {
+		return nil, _const.ErrDataFailNotFound
+	}
+
 	// Find the corresponding data file according to the file id
 	var dataFile *data2.DataFile
-	if logRecordPst.Fid == db.activeFile.FileID {
+	if db.activeFile != nil && logRecordPst.Fid == db.activeFile.FileID {
 		dataFile = db.activeFile
 	} else {
 		dataFile = db.olderFiles[logRecordPst.Fid]
@@ -337,7 +395,7 @@ func (db *DB) getValueByPosition(logRecordPst *data2.LogRecordPst) ([]byte, erro
 	// The corresponding data is read according to the offset
 	logRecord, _, err := dataFile.ReadLogRecord(logRecordPst.Offset)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 	if logRecord.Type == data2.LogRecordDeleted {
 		return nil, _const.ErrKeyNotFound
@@ -468,7 +526,7 @@ func (db *DB) loadIndexFromDataFiles() error {
 	var currentSeqNo = nonTransactionSeqNo
 
 	// Iterate through all file ids, processing records in the file
-	for i, fid := range db.fileIds {
+	for _, fid := range db.fileIds {
 		var fileID = uint32(fid)
 		// If the id is smaller than that of the file that did not participate in the merge recently,
 		// the hint file has been loaded
@@ -485,13 +543,32 @@ func (db *DB) loadIndexFromDataFiles() error {
 
 		// Obtain data
 		var offset int64 = 0
+		var tailErr error
 		for {
 			logRecord, size, err := dataFile.ReadLogRecord(offset)
 			if err != nil {
-				if err == io.EOF {
+				if errors.Is(err, io.EOF) {
 					break
 				}
-				return err
+				// A damaged record at the end of a data file is usually the
+				// result of an interrupted write or a truncated file. Keep the
+				// records before it instead of rejecting the whole database.
+				if !isRecoverableTailError(err) {
+					return err
+				}
+				if errors.Is(err, data2.ErrInvalidCRC) {
+					fileSize, sizeErr := dataFile.Size()
+					if sizeErr != nil {
+						return sizeErr
+					}
+					// Only ignore a checksum failure when the bad record
+					// reaches the end of the data file.
+					if size <= 0 || offset+size < fileSize {
+						return err
+					}
+				}
+				tailErr = err
+				break
 			}
 
 			// Construct index memory and save it
@@ -533,8 +610,21 @@ func (db *DB) loadIndexFromDataFiles() error {
 			offset += size
 		}
 
-		// If it is a current active file, update writeOff for this file
-		if i == len(db.fileIds)-1 {
+		fileSize, err := dataFile.Size()
+		if err != nil {
+			return err
+		}
+
+		if tailErr != nil || offset < fileSize {
+			zap.L().Warn("recover corrupted data file tail",
+				zap.Uint32("file_id", fileID),
+				zap.Int64("offset", offset),
+				zap.Int64("file_size", fileSize),
+				zap.Error(tailErr))
+			if err := db.truncateDataFile(fileID, offset); err != nil {
+				return err
+			}
+		} else if fileID == db.activeFile.FileID {
 			db.activeFile.WriteOff = offset
 		}
 	}
@@ -542,6 +632,47 @@ func (db *DB) loadIndexFromDataFiles() error {
 	// Update the transaction sequence number to the database field
 	db.transSeqNo = currentSeqNo
 
+	return nil
+}
+
+// isRecoverableTailError reports whether a read failure can represent a
+// truncated or partially written record at the end of a data file.
+func isRecoverableTailError(err error) bool {
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, data2.ErrInvalidCRC)
+}
+
+// truncateDataFile removes unreadable data after offset and reopens the file
+// so subsequent reads and appends start at a valid record boundary.
+func (db *DB) truncateDataFile(fileID uint32, offset int64) error {
+	var dataFile *data2.DataFile
+	if fileID == db.activeFile.FileID {
+		dataFile = db.activeFile
+	} else {
+		dataFile = db.olderFiles[fileID]
+	}
+	if dataFile == nil {
+		return _const.ErrDataFailNotFound
+	}
+
+	path := data2.GetDataFileName(db.options.DirPath, fileID)
+	if err := dataFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Truncate(path, offset); err != nil {
+		return err
+	}
+
+	reopened, err := data2.OpenDataFile(db.options.DirPath, fileID,
+		db.options.DataFileSize, db.options.FIOType)
+	if err != nil {
+		return err
+	}
+	reopened.WriteOff = offset
+	if fileID == db.activeFile.FileID {
+		db.activeFile = reopened
+	} else {
+		db.olderFiles[fileID] = reopened
+	}
 	return nil
 }
 
