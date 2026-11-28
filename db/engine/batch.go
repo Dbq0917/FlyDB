@@ -120,13 +120,14 @@ func (wb *WriteBatch) Commit() error {
 		Key:  encodeLogRecordKeyWithSeq(lgrTransFinaKey, transSeq),
 		Type: data.LogRecordTransFinished,
 	}
-	if _, err := wb.db.appendLogRecord(finishedRecord); err != nil {
+	finishedPos, err := wb.db.appendLogRecord(finishedRecord)
+	if err != nil {
 		return err
 	}
 
 	// Decide whether to persist based on the configuration
-	if wb.options.SyncWrites && wb.db.activeFile != nil {
-		if err := wb.db.activeFile.Sync(); err != nil {
+	if wb.options.SyncWrites {
+		if err := wb.db.syncDataFile(finishedPos.Fid); err != nil {
 			return err
 		}
 	}

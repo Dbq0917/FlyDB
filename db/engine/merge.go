@@ -19,23 +19,22 @@ var (
 
 // Merge Clear the invalid data and generate the hint index file
 func (db *DB) Merge() error {
+	db.lock.Lock()
 	// If the database is empty, it is returned directly
 	if db.activeFile == nil {
+		db.lock.Unlock()
 		return nil
 	}
-	db.lock.Lock()
 	// If the merge is in progress, return directly
 	if db.isMerging {
 		db.lock.Unlock()
 		return _const.ErrMergeIsProgress
 	}
 	db.isMerging = true
-	defer func() {
-		db.isMerging = false
-	}()
 
 	// Persist the currently active file
 	if err := db.activeFile.Sync(); err != nil {
+		db.isMerging = false
 		db.lock.Unlock()
 		return err
 	}
@@ -44,8 +43,9 @@ func (db *DB) Merge() error {
 	db.olderFiles[db.activeFile.FileID] = db.activeFile
 	// Open a new active file
 	if err := db.setActiveDataFile(); err != nil {
+		db.isMerging = false
 		db.lock.Unlock()
-		return nil
+		return err
 	}
 
 	// Records files that have not participated in the merge recently
@@ -57,6 +57,11 @@ func (db *DB) Merge() error {
 		mergeFiles = append(mergeFiles, files)
 	}
 	db.lock.Unlock()
+	defer func() {
+		db.lock.Lock()
+		db.isMerging = false
+		db.lock.Unlock()
+	}()
 
 	// Sort merge files from smallest to largest
 	sort.Slice(mergeFiles, func(i, j int) bool {

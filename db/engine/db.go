@@ -47,14 +47,15 @@ import (
 // FlyDB provides a powerful and efficient storage solution for applications
 // that prioritize speed and responsiveness.
 type DB struct {
-	options    config.Options
-	lock       *sync.RWMutex
-	fileIds    []int                      // File id, which can only be used when the index is loaded
-	activeFile *data2.DataFile            // The current active data file that can be used for writing
-	olderFiles map[uint32]*data2.DataFile // Old data file that can only be read
-	index      index.Indexer              // Memory index
-	transSeqNo uint64                     // Transaction sequence number, globally increasing
-	isMerging  bool                       // Whether are merging
+	options      config.Options
+	lock         *sync.RWMutex
+	fileSyncLock *sync.Mutex
+	fileIds      []int                      // File id, which can only be used when the index is loaded
+	activeFile   *data2.DataFile            // The current active data file that can be used for writing
+	olderFiles   map[uint32]*data2.DataFile // Old data file that can only be read
+	index        index.Indexer              // Memory index
+	transSeqNo   uint64                     // Transaction sequence number, globally increasing
+	isMerging    bool                       // Whether are merging
 }
 
 // NewDB open a new db instance
@@ -74,10 +75,11 @@ func NewDB(options config.Options) (*DB, error) {
 
 	// init db instance
 	db := &DB{
-		options:    options,
-		lock:       new(sync.RWMutex),
-		olderFiles: make(map[uint32]*data2.DataFile),
-		index:      index.NewIndexer(options.IndexType, options.DirPath),
+		options:      options,
+		lock:         new(sync.RWMutex),
+		fileSyncLock: new(sync.Mutex),
+		olderFiles:   make(map[uint32]*data2.DataFile),
+		index:        index.NewIndexer(options.IndexType, options.DirPath),
 	}
 
 	// load merge files
@@ -115,11 +117,15 @@ func checkOptions(options config.Options) error {
 // Close the db instance
 func (db *DB) Close() error {
 	zap.L().Info("close db", zap.Any("options", db.options))
+	db.fileSyncLock.Lock()
+	defer db.fileSyncLock.Unlock()
+
+	db.lock.Lock()
+	defer db.lock.Unlock()
+
 	if db.activeFile == nil {
 		return nil
 	}
-	db.lock.Lock()
-	defer db.lock.Unlock()
 
 	// close active file
 	if err := db.activeFile.Close(); err != nil {
@@ -137,11 +143,15 @@ func (db *DB) Close() error {
 // Sync the db instance
 func (db *DB) Sync() error {
 	zap.L().Info("sync db", zap.Any("options", db.options))
+	db.fileSyncLock.Lock()
+	defer db.fileSyncLock.Unlock()
+
+	db.lock.RLock()
+	defer db.lock.RUnlock()
+
 	if db.activeFile == nil {
 		return nil
 	}
-	db.lock.Lock()
-	defer db.lock.Unlock()
 	return db.activeFile.Sync()
 }
 
@@ -161,7 +171,7 @@ func (db *DB) Put(key []byte, value []byte) error {
 	}
 
 	// append log record
-	pos, err := db.appendLogRecordWithLock(logRecord)
+	pos, err := db.appendLogRecord(logRecord)
 	if err != nil {
 		return err
 	}
@@ -174,16 +184,14 @@ func (db *DB) Put(key []byte, value []byte) error {
 	return nil
 }
 
-// appendLogRecord ethod added lock logic split,
-// to avoid batch write resulting in deadlock problems
-func (db *DB) appendLogRecordWithLock(logRecord *data2.LogRecord) (*data2.LogRecordPst, error) {
+// appendLogRecord Append data to a file.
+// The write lock only covers one append and any file switch it needs. WriteBatch
+// calls this for each record, so a large commit does not hold up readers for the
+// whole batch or its final fsync.
+func (db *DB) appendLogRecord(logRecord *data2.LogRecord) (*data2.LogRecordPst, error) {
 	db.lock.Lock()
 	defer db.lock.Unlock()
-	return db.appendLogRecord(logRecord)
-}
 
-// appendLogRecord Append data to a file
-func (db *DB) appendLogRecord(logRecord *data2.LogRecord) (*data2.LogRecordPst, error) {
 	// Check whether the active data file exists
 	// Initializes the data file if empty
 	if db.activeFile == nil {
@@ -228,6 +236,12 @@ func (db *DB) appendLogRecord(logRecord *data2.LogRecord) (*data2.LogRecordPst, 
 	}
 	return pst, nil
 
+}
+
+// appendLogRecordWithLock keeps the old single-record entry point for callers
+// that used the split locking API.
+func (db *DB) appendLogRecordWithLock(logRecord *data2.LogRecord) (*data2.LogRecordPst, error) {
+	return db.appendLogRecord(logRecord)
 }
 
 // Set the current active file
@@ -322,12 +336,7 @@ func (db *DB) Fold(f func(key []byte, value []byte) bool) error {
 // getValueByPosition Get the corresponding value based on the location index information
 func (db *DB) getValueByPosition(logRecordPst *data2.LogRecordPst) ([]byte, error) {
 	// Find the corresponding data file according to the file id
-	var dataFile *data2.DataFile
-	if logRecordPst.Fid == db.activeFile.FileID {
-		dataFile = db.activeFile
-	} else {
-		dataFile = db.olderFiles[logRecordPst.Fid]
-	}
+	dataFile := db.getDataFileByID(logRecordPst.Fid)
 
 	// The data file is empty
 	if dataFile == nil {
@@ -344,6 +353,32 @@ func (db *DB) getValueByPosition(logRecordPst *data2.LogRecordPst) ([]byte, erro
 	}
 
 	return logRecord.Value, nil
+}
+
+// getDataFileByID returns a data file from the current file set.
+// Callers must hold db.lock for reading or writing.
+func (db *DB) getDataFileByID(fileID uint32) *data2.DataFile {
+	if db.activeFile != nil && fileID == db.activeFile.FileID {
+		return db.activeFile
+	}
+	return db.olderFiles[fileID]
+}
+
+// syncDataFile flushes the segment containing a committed record. A batch may
+// span multiple data files, so syncing db.activeFile is not enough: the finish
+// record can already be in a file that has since become read-only.
+func (db *DB) syncDataFile(fileID uint32) error {
+	db.fileSyncLock.Lock()
+	defer db.fileSyncLock.Unlock()
+
+	db.lock.RLock()
+	defer db.lock.RUnlock()
+
+	dataFile := db.getDataFileByID(fileID)
+	if dataFile == nil {
+		return _const.ErrDataFailNotFound
+	}
+	return dataFile.Sync()
 }
 
 // Delete data according to the key
@@ -367,7 +402,7 @@ func (db *DB) Delete(key []byte) error {
 	}
 
 	// Write to the data file
-	_, err := db.appendLogRecordWithLock(logRecord)
+	_, err := db.appendLogRecord(logRecord)
 	if err != nil {
 		return err
 	}

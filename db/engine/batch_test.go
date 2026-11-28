@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"bytes"
+	"fmt"
 	"github.com/ByteStorage/FlyDB/config"
 	"github.com/ByteStorage/FlyDB/lib/const"
 	"github.com/ByteStorage/FlyDB/lib/randkv"
 	"github.com/stretchr/testify/assert"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -110,4 +113,141 @@ func TestDB_WriteBatch1(t *testing.T) {
 	err = wb.Commit()
 	assert.Nil(t, err)
 
+}
+
+func TestDB_WriteBatchConcurrentPutAndGet(t *testing.T) {
+	opts := config.DefaultOptions
+	dir, _ := os.MkdirTemp("", "flydb-batch-concurrent")
+	opts.DirPath = dir
+	opts.DataFileSize = 8 * 1024
+	db, err := NewDB(opts)
+	defer destroyDB(db)
+	assert.Nil(t, err)
+	assert.NotNil(t, db)
+
+	stop := make(chan struct{})
+	errs := make(chan error, 6)
+	var writerWG sync.WaitGroup
+	var readerWG sync.WaitGroup
+
+	for worker := 0; worker < 2; worker++ {
+		writerWG.Add(1)
+		go func(worker int) {
+			defer writerWG.Done()
+			for i := 0; i < 500; i++ {
+				key := []byte(fmt.Sprintf("put-%d-%d", worker, i))
+				if err := db.Put(key, bytes.Repeat([]byte{byte(worker)}, 64)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(worker)
+	}
+
+	batchOpts := config.DefaultWriteBatchOptions
+	batchOpts.SyncWrites = true
+	for worker := 0; worker < 2; worker++ {
+		writerWG.Add(1)
+		go func(worker int) {
+			defer writerWG.Done()
+			for i := 0; i < 20; i++ {
+				wb := db.NewWriteBatch(batchOpts)
+				for j := 0; j < 50; j++ {
+					key := []byte(fmt.Sprintf("batch-%d-%d-%d", worker, i, j))
+					if err := wb.Put(key, bytes.Repeat([]byte{byte(worker)}, 64)); err != nil {
+						errs <- err
+						return
+					}
+				}
+				if err := wb.Commit(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(worker)
+	}
+
+	for worker := 0; worker < 2; worker++ {
+		readerWG.Add(1)
+		go func(worker int) {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = db.Get([]byte(fmt.Sprintf("put-%d-%d", worker, worker)))
+					_, _ = db.Get([]byte(fmt.Sprintf("batch-%d-0-0", worker)))
+				}
+			}
+		}(worker)
+	}
+
+	readerWG.Add(1)
+	go func() {
+		defer readerWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if err := db.Sync(); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}
+	}()
+
+	// Let the four writer goroutines finish, then stop the background readers.
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+
+	close(errs)
+	for err := range errs {
+		assert.Nil(t, err)
+	}
+}
+
+func TestDB_WriteBatchAcrossDataFilesRestart(t *testing.T) {
+	opts := config.DefaultOptions
+	dir, _ := os.MkdirTemp("", "flydb-batch-segments")
+	opts.DirPath = dir
+	opts.DataFileSize = 1024
+	db, err := NewDB(opts)
+	assert.Nil(t, err)
+	assert.NotNil(t, db)
+
+	values := make(map[string][]byte)
+	wbOpts := config.DefaultWriteBatchOptions
+	wbOpts.SyncWrites = true
+	wb := db.NewWriteBatch(wbOpts)
+	for i := 0; i < 20; i++ {
+		key := fmt.Sprintf("segment-key-%02d", i)
+		value := bytes.Repeat([]byte{byte(i)}, 200)
+		values[key] = value
+		err = wb.Put([]byte(key), value)
+		assert.Nil(t, err)
+	}
+	err = wb.Commit()
+	assert.Nil(t, err)
+
+	// The transaction records and its finish marker must span data files.
+	assert.Greater(t, len(db.olderFiles), 0)
+
+	err = db.Close()
+	assert.Nil(t, err)
+
+	db2, err := NewDB(opts)
+	defer destroyDB(db2)
+	assert.Nil(t, err)
+	assert.NotNil(t, db2)
+	assert.Equal(t, uint64(1), db2.transSeqNo)
+
+	for key, want := range values {
+		got, err := db2.Get([]byte(key))
+		assert.Nil(t, err)
+		assert.Equal(t, want, got)
+	}
 }
