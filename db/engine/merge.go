@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	data2 "github.com/ByteStorage/FlyDB/db/data"
 	"github.com/ByteStorage/FlyDB/lib/const"
 	"io"
@@ -19,10 +20,22 @@ var (
 
 // Merge Clear the invalid data and generate the hint index file
 func (db *DB) Merge() error {
+	return db.MergeWithContext(context.Background())
+}
+
+// MergeWithContext is the cancelable variant of Merge. When ctx is canceled the
+// merge stops at the next read point, removes the half-finished merge
+// directory and returns ctx.Err(). The original data files are never modified,
+// so a canceled merge leaves the database untouched.
+func (db *DB) MergeWithContext(ctx context.Context) error {
 	// If the database is empty, it is returned directly
 	if db.activeFile == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	db.lock.Lock()
 	// If the merge is in progress, return directly
 	if db.isMerging {
@@ -30,8 +43,23 @@ func (db *DB) Merge() error {
 		return _const.ErrMergeIsProgress
 	}
 	db.isMerging = true
+	mergeCtx, mergeCancel := context.WithCancel(ctx)
+	mergeDone := make(chan struct{})
+	db.mergeCtx = mergeCtx
+	db.mergeCancel = mergeCancel
+	db.mergeDone = mergeDone
+
+	// All state transitions run under db.lock, including the isMerging reset,
+	// so Close can observe a consistent snapshot while waiting for mergeDone.
 	defer func() {
+		db.lock.Lock()
 		db.isMerging = false
+		db.mergeCtx = nil
+		db.mergeCancel = nil
+		db.mergeDone = nil
+		db.lock.Unlock()
+		mergeCancel()
+		close(mergeDone)
 	}()
 
 	// Persist the currently active file
@@ -45,7 +73,7 @@ func (db *DB) Merge() error {
 	// Open a new active file
 	if err := db.setActiveDataFile(); err != nil {
 		db.lock.Unlock()
-		return nil
+		return err
 	}
 
 	// Records files that have not participated in the merge recently
@@ -58,12 +86,34 @@ func (db *DB) Merge() error {
 	}
 	db.lock.Unlock()
 
+	// Everything below only reads the original data files and writes into the
+	// separate merge directory. On any failure or cancellation the partial
+	// merge directory is removed and the original files are left untouched.
+	mergePath := db.getMergePath()
+	var mergeDB *DB
+	var hintFile, mergeFinaFile *data2.DataFile
+	var err error
+	mergeFinished := false
+	defer func() {
+		if hintFile != nil {
+			_ = hintFile.Close()
+		}
+		if mergeFinaFile != nil {
+			_ = mergeFinaFile.Close()
+		}
+		if mergeDB != nil {
+			_ = mergeDB.Close()
+		}
+		if !mergeFinished {
+			_ = os.RemoveAll(mergePath)
+		}
+	}()
+
 	// Sort merge files from smallest to largest
 	sort.Slice(mergeFiles, func(i, j int) bool {
 		return mergeFiles[i].FileID < mergeFiles[j].FileID
 	})
 
-	mergePath := db.getMergePath()
 	// If the directory exists, it has been merged and needs to be deleted
 	if _, err := os.Stat(mergePath); err == nil {
 		if err := os.RemoveAll(mergePath); err != nil {
@@ -79,20 +129,31 @@ func (db *DB) Merge() error {
 	mergeOptions := db.options
 	mergeOptions.DirPath = mergePath
 	mergeOptions.SyncWrite = false
-	mergeDB, err := NewDB(mergeOptions)
+	mergeDB, err = NewDB(mergeOptions)
 	if err != nil {
 		return err
 	}
 
 	// Open the hint file storage index
-	hintFile, err := data2.OpenHintFile(mergePath, db.options.DataFileSize, db.options.FIOType)
+	hintFile, err = data2.OpenHintFile(mergePath, db.options.DataFileSize, db.options.FIOType)
 	if err != nil {
 		return err
 	}
+
+	if err := mergeCtx.Err(); err != nil {
+		return mergeCtx.Err()
+	}
+
 	// Walk through each data file
 	for _, files := range mergeFiles {
 		var offset int64 = 0
 		for {
+			// Cancellation check at every read point: stop before touching the
+			// next record so the deferred cleanup can discard the partial output.
+			if err := mergeCtx.Err(); err != nil {
+				return err
+			}
+
 			logRecord, size, err := files.ReadLogRecord(offset)
 
 			// Check if there was an error while reading the log record
@@ -126,6 +187,10 @@ func (db *DB) Merge() error {
 		}
 	}
 
+	if err := mergeCtx.Err(); err != nil {
+		return err
+	}
+
 	// persistence
 	if err := hintFile.Sync(); err != nil {
 		return err
@@ -135,7 +200,7 @@ func (db *DB) Merge() error {
 	}
 
 	// Write a file that identifies the merge completion
-	mergeFinaFile, err := data2.OpenMergeFinaFile(mergePath, db.options.DataFileSize, db.options.FIOType)
+	mergeFinaFile, err = data2.OpenMergeFinaFile(mergePath, db.options.DataFileSize, db.options.FIOType)
 	if err != nil {
 		return err
 	}
@@ -155,8 +220,21 @@ func (db *DB) Merge() error {
 		return err
 	}
 
+	mergeFinished = true
 	return nil
 
+}
+
+// CancelMerge requests cancellation of an in-progress Merge. The Merge call
+// will stop at its next read point, remove its partial merge directory and
+// return context.Canceled. It is safe to call when no merge is running.
+func (db *DB) CancelMerge() {
+	db.lock.RLock()
+	cancel := db.mergeCancel
+	db.lock.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (db *DB) getMergePath() string {

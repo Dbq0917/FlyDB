@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"github.com/ByteStorage/FlyDB/config"
 	data2 "github.com/ByteStorage/FlyDB/db/data"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // DB represents a FlyDB database instance,
@@ -47,14 +49,17 @@ import (
 // FlyDB provides a powerful and efficient storage solution for applications
 // that prioritize speed and responsiveness.
 type DB struct {
-	options    config.Options
-	lock       *sync.RWMutex
-	fileIds    []int                      // File id, which can only be used when the index is loaded
-	activeFile *data2.DataFile            // The current active data file that can be used for writing
-	olderFiles map[uint32]*data2.DataFile // Old data file that can only be read
-	index      index.Indexer              // Memory index
-	transSeqNo uint64                     // Transaction sequence number, globally increasing
-	isMerging  bool                       // Whether are merging
+	options     config.Options
+	lock        *sync.RWMutex
+	fileIds     []int                      // File id, which can only be used when the index is loaded
+	activeFile  *data2.DataFile            // The current active data file that can be used for writing
+	olderFiles  map[uint32]*data2.DataFile // Old data file that can only be read
+	index       index.Indexer              // Memory index
+	transSeqNo  uint64                     // Transaction sequence number, globally increasing
+	isMerging   bool                       // Whether are merging
+	mergeCtx    context.Context            // Context used to cancel an in-progress merge
+	mergeCancel context.CancelFunc         // Cancel function for the in-progress merge
+	mergeDone   chan struct{}              // Closed when the in-progress merge returns
 }
 
 // NewDB open a new db instance
@@ -118,8 +123,34 @@ func (db *DB) Close() error {
 	if db.activeFile == nil {
 		return nil
 	}
+
+	// Merge reads the old data files without holding db.lock, so closing the
+	// files while a merge is still running would unmap the mmap region out from
+	// under it. Wait until the merge finishes (either completes or is canceled
+	// and cleaned up) before closing any data file.
+	for {
+		db.lock.RLock()
+		if !db.isMerging {
+			db.lock.RUnlock()
+			break
+		}
+		mergeDone := db.mergeDone
+		db.lock.RUnlock()
+
+		if mergeDone != nil {
+			<-mergeDone
+		} else {
+			// The merge is still in the short setup window before mergeDone is
+			// published; yield and re-check instead of spinning.
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
 	db.lock.Lock()
 	defer db.lock.Unlock()
+	if db.activeFile == nil {
+		return nil
+	}
 
 	// close active file
 	if err := db.activeFile.Close(); err != nil {
