@@ -31,12 +31,21 @@ func (bt *BTree) Put(key []byte, pst *data.LogRecordPst) bool {
 	bt.lock.Lock()
 	defer bt.lock.Unlock()
 
+	if oldItem := bt.tree.Get(&Item{key: key}); oldItem != nil {
+		if !pst.NewerThan(oldItem.(*Item).pst) {
+			return true
+		}
+	}
+
 	it := &Item{key: key, pst: pst}
 	bt.tree.ReplaceOrInsert(it)
 	return true
 }
 
 func (bt *BTree) Get(key []byte) *data.LogRecordPst {
+	bt.lock.RLock()
+	defer bt.lock.RUnlock()
+
 	it := &Item{key: key}
 	btreeItem := bt.tree.Get(it)
 	if btreeItem == nil {
@@ -56,6 +65,8 @@ func (bt *BTree) Delete(key []byte) bool {
 }
 
 func (bt *BTree) Size() int {
+	bt.lock.RLock()
+	defer bt.lock.RUnlock()
 	return bt.tree.Len()
 }
 

@@ -39,6 +39,22 @@ type LogRecordPst struct {
 	Offset int64  // Offset: Indicates the position in the data file where the data is stored
 }
 
+// NewerThan reports whether pst was written after other.
+// Data files are appended in increasing file-ID and offset order, so the
+// position is also the logical write order of a key.
+func (pst *LogRecordPst) NewerThan(other *LogRecordPst) bool {
+	if pst == nil {
+		return false
+	}
+	if other == nil {
+		return true
+	}
+	if pst.Fid != other.Fid {
+		return pst.Fid > other.Fid
+	}
+	return pst.Offset > other.Offset
+}
+
 // TransactionRecord temporarily holds transaction-related data.
 type TransactionRecord struct {
 	Record *LogRecord    // The log record associated with the transaction

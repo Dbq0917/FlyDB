@@ -96,6 +96,9 @@ func (wb *WriteBatch) Commit() error {
 		return _const.ErrExceedMaxBatchNum
 	}
 
+	wb.db.writeLock.Lock()
+	defer wb.db.writeLock.Unlock()
+
 	// Gets the current, most recent transaction sequence number
 	transSeq := atomic.AddUint64(&wb.db.transSeqNo, 1)
 
@@ -104,7 +107,7 @@ func (wb *WriteBatch) Commit() error {
 	// It needs to be stored temporarily
 	positions := make(map[string]*data.LogRecordPst)
 	for _, record := range wb.temporaryDataWrites {
-		logRecordPst, err := wb.db.appendLogRecord(&data.LogRecord{
+		logRecordPst, err := wb.db.appendLogRecordWithLock(&data.LogRecord{
 			Key:   encodeLogRecordKeyWithSeq(record.Key, transSeq),
 			Value: record.Value,
 			Type:  record.Type,
@@ -120,13 +123,13 @@ func (wb *WriteBatch) Commit() error {
 		Key:  encodeLogRecordKeyWithSeq(lgrTransFinaKey, transSeq),
 		Type: data.LogRecordTransFinished,
 	}
-	if _, err := wb.db.appendLogRecord(finishedRecord); err != nil {
+	if _, err := wb.db.appendLogRecordWithLock(finishedRecord); err != nil {
 		return err
 	}
 
 	// Decide whether to persist based on the configuration
-	if wb.options.SyncWrites && wb.db.activeFile != nil {
-		if err := wb.db.activeFile.Sync(); err != nil {
+	if wb.options.SyncWrites {
+		if err := wb.db.Sync(); err != nil {
 			return err
 		}
 	}

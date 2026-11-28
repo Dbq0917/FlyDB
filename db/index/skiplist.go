@@ -28,6 +28,12 @@ func (sl *SkipList) Put(key []byte, pst *data.LogRecordPst) bool {
 	sl.lock.Lock()
 	defer sl.lock.Unlock()
 
+	if oldPst := sl.list.Find(key); oldPst != nil {
+		if !pst.NewerThan(*oldPst) {
+			return true
+		}
+	}
+
 	sl.list.Insert(key, pst)
 	return true
 }

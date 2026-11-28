@@ -95,3 +95,12 @@ func TestGetLogRecordCRC(t *testing.T) {
 	assert.Equal(t, uint32(3920004365), crc3)
 
 }
+
+func TestLogRecordPstNewerThan(t *testing.T) {
+	assert.True(t, (&LogRecordPst{Fid: 2, Offset: 0}).NewerThan(&LogRecordPst{Fid: 1, Offset: 100}))
+	assert.True(t, (&LogRecordPst{Fid: 1, Offset: 101}).NewerThan(&LogRecordPst{Fid: 1, Offset: 100}))
+	assert.False(t, (&LogRecordPst{Fid: 1, Offset: 100}).NewerThan(&LogRecordPst{Fid: 1, Offset: 100}))
+	assert.False(t, (&LogRecordPst{Fid: 1, Offset: 100}).NewerThan(&LogRecordPst{Fid: 2, Offset: 0}))
+	assert.True(t, (&LogRecordPst{Fid: 0, Offset: 0}).NewerThan(nil))
+	assert.False(t, (*LogRecordPst)(nil).NewerThan(&LogRecordPst{Fid: 0, Offset: 0}))
+}

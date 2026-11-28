@@ -49,6 +49,7 @@ import (
 type DB struct {
 	options    config.Options
 	lock       *sync.RWMutex
+	writeLock  *sync.Mutex                // Serializes appends and index publication
 	fileIds    []int                      // File id, which can only be used when the index is loaded
 	activeFile *data2.DataFile            // The current active data file that can be used for writing
 	olderFiles map[uint32]*data2.DataFile // Old data file that can only be read
@@ -76,6 +77,7 @@ func NewDB(options config.Options) (*DB, error) {
 	db := &DB{
 		options:    options,
 		lock:       new(sync.RWMutex),
+		writeLock:  new(sync.Mutex),
 		olderFiles: make(map[uint32]*data2.DataFile),
 		index:      index.NewIndexer(options.IndexType, options.DirPath),
 	}
@@ -159,6 +161,9 @@ func (db *DB) Put(key []byte, value []byte) error {
 		Value: value,
 		Type:  data2.LogRecordNormal,
 	}
+
+	db.writeLock.Lock()
+	defer db.writeLock.Unlock()
 
 	// append log record
 	pos, err := db.appendLogRecordWithLock(logRecord)
@@ -354,6 +359,9 @@ func (db *DB) Delete(key []byte) error {
 	if len(key) == 0 {
 		return _const.ErrKeyIsEmpty
 	}
+
+	db.writeLock.Lock()
+	defer db.writeLock.Unlock()
 
 	// Check whether the key exists. If it does not exist, return it
 	if pst := db.index.Get(key); pst == nil {

@@ -13,6 +13,7 @@ you can directly implement this interface
 */
 type Indexer interface {
 	// Put stores the position information of the key in the index.
+	// An older position never replaces a newer one for the same key.
 	Put(key []byte, pst *data.LogRecordPst) bool
 
 	// Get retrieves the position information of the key from the index.

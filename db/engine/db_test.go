@@ -1,11 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"fmt"
 	"github.com/ByteStorage/FlyDB/config"
+	"github.com/ByteStorage/FlyDB/db/data"
 	"github.com/ByteStorage/FlyDB/lib/const"
 	"github.com/ByteStorage/FlyDB/lib/randkv"
 	"github.com/stretchr/testify/assert"
+	"io"
 	"os"
 	"sync"
 	"testing"
@@ -206,6 +209,92 @@ func TestDB_ConcurrentPut(t *testing.T) {
 	}()
 	wg.Wait()
 	fmt.Printf("All workers done\n")
+}
+
+func TestDB_ConcurrentSameKeyPutKeepsLatestPosition(t *testing.T) {
+	indexTypes := []struct {
+		name      string
+		indexType config.IndexerType
+	}{
+		{name: "btree", indexType: config.Btree},
+		{name: "art", indexType: config.ART},
+		{name: "skiplist", indexType: config.SkipList},
+		{name: "art-with-bloom", indexType: config.ARTWithBloom},
+	}
+
+	for _, indexType := range indexTypes {
+		t.Run(indexType.name, func(t *testing.T) {
+			opts := config.DefaultOptions
+			dir, _ := os.MkdirTemp("", "flydb-same-key")
+			t.Cleanup(func() {
+				_ = os.RemoveAll(dir)
+			})
+			opts.DirPath = dir
+			opts.DataFileSize = 64 * 1024 * 1024
+			opts.SyncWrite = false
+			opts.IndexType = indexType.indexType
+			db, err := NewDB(opts)
+			assert.Nil(t, err)
+			assert.NotNil(t, db)
+
+			key := []byte("hot-key")
+			const (
+				workers    = 8
+				iterations = 500
+			)
+
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for worker := 0; worker < workers; worker++ {
+				go func(worker int) {
+					defer wg.Done()
+					for i := 0; i < iterations; i++ {
+						value := []byte(fmt.Sprintf("%d-%d", worker, i))
+						assert.Nil(t, db.Put(key, value))
+					}
+				}(worker)
+			}
+			wg.Wait()
+
+			expected := latestValueInDataFile(t, db.activeFile, key)
+			value, err := db.Get(key)
+			assert.Nil(t, err)
+			assert.Equal(t, expected, value)
+
+			assert.Nil(t, db.Close())
+			db2, err := NewDB(opts)
+			assert.Nil(t, err)
+			assert.NotNil(t, db2)
+			defer db2.Clean()
+
+			value, err = db2.Get(key)
+			assert.Nil(t, err)
+			assert.Equal(t, expected, value)
+		})
+	}
+}
+
+func latestValueInDataFile(t *testing.T, dataFile *data.DataFile, key []byte) []byte {
+	t.Helper()
+
+	var (
+		offset int64
+		latest []byte
+	)
+	for {
+		record, size, err := dataFile.ReadLogRecord(offset)
+		if err == io.EOF {
+			break
+		}
+		assert.Nil(t, err)
+
+		recordKey, _ := parseLogRecordKeyAndSeq(record.Key)
+		if bytes.Equal(recordKey, key) && record.Type == data.LogRecordNormal {
+			latest = append([]byte(nil), record.Value...)
+		}
+		offset += size
+	}
+	return latest
 }
 
 func TestDB_Get(t *testing.T) {

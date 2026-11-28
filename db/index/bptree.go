@@ -55,6 +55,11 @@ func NewBPlusTree(dirPath string) *BPlusTree {
 func (bptree *BPlusTree) Put(key []byte, pst *data.LogRecordPst) bool {
 	if err := bptree.tree.Update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(indexBucketName)
+		if value := bucket.Get(key); len(value) != 0 {
+			if !pst.NewerThan(data.DecodeLogRecordPst(value)) {
+				return nil
+			}
+		}
 		return bucket.Put(key, data.EncodeLogRecordPst(pst))
 	}); err != nil {
 		panic(ErrPutValueFailed)

@@ -29,17 +29,19 @@ func NewARTWithBloom() *AdaptiveRadixTreeWithBloom {
 func (artree *AdaptiveRadixTreeWithBloom) Put(key []byte, pst *data.LogRecordPst) bool {
 	artree.lock.Lock()
 	defer artree.lock.Unlock()
-	artree.tree.Insert(key, pst)
+	if value, found := artree.tree.Search(key); !found || pst.NewerThan(value.(*data.LogRecordPst)) {
+		artree.tree.Insert(key, pst)
+	}
 	artree.filter.Add(key)
 	return true
 }
 
 func (artree *AdaptiveRadixTreeWithBloom) Get(key []byte) *data.LogRecordPst {
+	artree.lock.RLock()
+	defer artree.lock.RUnlock()
 	if !artree.filter.MayContainItem(key) {
 		return nil
 	}
-	artree.lock.RLock()
-	defer artree.lock.RUnlock()
 	value, found := artree.tree.Search(key)
 	if !found {
 		return nil
@@ -48,11 +50,11 @@ func (artree *AdaptiveRadixTreeWithBloom) Get(key []byte) *data.LogRecordPst {
 }
 
 func (artree *AdaptiveRadixTreeWithBloom) Delete(key []byte) bool {
+	artree.lock.Lock()
+	defer artree.lock.Unlock()
 	if !artree.filter.MayContainItem(key) {
 		return false
 	}
-	artree.lock.Lock()
-	defer artree.lock.Unlock()
 	_, deleted := artree.tree.Delete(key)
 	return deleted
 }

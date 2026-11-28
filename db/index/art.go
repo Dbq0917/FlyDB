@@ -28,6 +28,11 @@ func NewART() *AdaptiveRadixTree {
 func (artree *AdaptiveRadixTree) Put(key []byte, pst *data.LogRecordPst) bool {
 	artree.lock.Lock()
 	defer artree.lock.Unlock()
+	if value, found := artree.tree.Search(key); found {
+		if !pst.NewerThan(value.(*data.LogRecordPst)) {
+			return true
+		}
+	}
 	artree.tree.Insert(key, pst)
 	return true
 }
